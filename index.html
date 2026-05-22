@@ -1,0 +1,954 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>모기 잡기</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    background: #0a0a0a;
+    font-family: -apple-system, BlinkMacSystemFont, "Pretendard", "Apple SD Gothic Neo", system-ui, sans-serif;
+    color: #fff;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #stage {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    background: #000;
+  }
+  #video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);
+    filter: brightness(0.55) saturate(0.7) contrast(1.05);
+  }
+  #canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  #hud {
+    position: absolute;
+    top: 24px;
+    left: 24px;
+    pointer-events: none;
+    mix-blend-mode: difference;
+  }
+  #hud .label {
+    font-size: 11px;
+    letter-spacing: 0.2em;
+    opacity: 0.7;
+    text-transform: uppercase;
+  }
+  #hud #score {
+    font-size: 44px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    margin-top: 4px;
+  }
+  #status {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    text-align: center;
+    padding: 24px;
+  }
+  #status .title {
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+  }
+  #status .sub {
+    font-size: 14px;
+    opacity: 0.7;
+    max-width: 320px;
+    line-height: 1.6;
+  }
+  #status .err {
+    color: #ff8a8a;
+    font-size: 13px;
+    max-width: 320px;
+  }
+  button {
+    margin-top: 8px;
+    background: #fff;
+    color: #000;
+    border: none;
+    padding: 14px 28px;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: transform 0.15s ease, background 0.15s ease;
+  }
+  button:hover { background: #f0f0f0; transform: translateY(-1px); }
+  button:active { transform: translateY(0); }
+  #hint {
+    position: absolute;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 11px;
+    letter-spacing: 0.15em;
+    opacity: 0.5;
+    text-transform: uppercase;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="hud">
+    <div class="label">잡은 모기</div>
+    <div id="score">0</div>
+  </div>
+  <div id="hint" style="display:none">주먹 = 펀치 / 손바닥 휙 = 파리채 / 손가락 오므려 잡고 놓기 = 던지기</div>
+  <div id="status">
+    <div class="title">모기 잡기</div>
+    <div class="sub">
+      <b>주먹</b>으로 펀치 · <b>손바닥</b>을 휘둘러 파리채<br>
+      <b>손가락 오므려 잡고</b> 놓으면 던지기
+    </div>
+    <button id="start">시작하기</button>
+  </div>
+</div>
+
+<script type="module">
+import {
+  PoseLandmarker,
+  HandLandmarker,
+  FilesetResolver
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.9/vision_bundle.mjs";
+
+const video    = document.getElementById('video');
+const canvas   = document.getElementById('canvas');
+const ctx      = canvas.getContext('2d');
+const scoreEl  = document.getElementById('score');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+const hintEl   = document.getElementById('hint');
+
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+let W = 0, H = 0;
+
+function resize() {
+  W = canvas.width  = Math.floor(window.innerWidth  * DPR);
+  H = canvas.height = Math.floor(window.innerHeight * DPR);
+  canvas.style.width  = window.innerWidth  + 'px';
+  canvas.style.height = window.innerHeight + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- mosquito ----------
+class Mosquito {
+  constructor(x, y) {
+    // default spawn inside the safe zone (avoid camera-cropped corners)
+    this.x = x ?? (W * 0.22 + Math.random() * W * 0.56);
+    this.y = y ?? (H * 0.18 + Math.random() * H * 0.45);
+    this.vx = (Math.random() - 0.5) * 1.2 * DPR;
+    this.vy = (Math.random() - 0.5) * 1.2 * DPR;
+    this.phase = Math.random() * Math.PI * 2;
+    this.size = (7 + Math.random() * 4) * DPR;
+    this.alive = true;
+    this.deathT = 0;
+    this.rot = 0;
+    this.spin = 0;
+    this.opacity = 1;
+    this.landed = false;
+    this.landT = 0;
+    this.flashScale = 1;
+  }
+
+  update(dt, t) {
+    // gripped — position set externally by the grab logic; just wiggle
+    if (this.held) {
+      this.rot = Math.sin(t * 0.012) * 0.35;
+      return;
+    }
+    if (this.alive) {
+      this.phase += dt * 0.004;
+      // wandering: noisy figure-8
+      this.vx += (Math.sin(this.phase * 1.3) * 0.4 - this.vx * 0.04) * 0.4 * DPR;
+      this.vy += (Math.cos(this.phase * 1.7) * 0.4 - this.vy * 0.04) * 0.4 * DPR;
+      // gentle random kick
+      if (Math.random() < 0.02) {
+        this.vx += (Math.random() - 0.5) * 1.5 * DPR;
+        this.vy += (Math.random() - 0.5) * 1.5 * DPR;
+      }
+      // clamp speed
+      const sp = Math.hypot(this.vx, this.vy);
+      const max = 2.5 * DPR;
+      if (sp > max) { this.vx *= max / sp; this.vy *= max / sp; }
+
+      this.x += this.vx;
+      this.y += this.vy;
+
+      // safe zone — strong spring pulling away from edges
+      // (camera crops user's hands near edges so we keep mosquitoes inside ~70% area)
+      const safeX = W * 0.16;
+      const safeYTop = H * 0.14;
+      const safeYBot = H * 0.74;
+      const k = 0.005;
+      if (this.x < safeX)         this.vx += (safeX - this.x) * k;
+      if (this.x > W - safeX)     this.vx -= (this.x - (W - safeX)) * k;
+      if (this.y < safeYTop)      this.vy += (safeYTop - this.y) * k;
+      if (this.y > safeYBot)      this.vy -= (this.y - safeYBot) * k;
+
+      // hard clamp at extreme edges (failsafe)
+      const hardM = 8 * DPR;
+      if (this.x < hardM)         { this.x = hardM; this.vx = Math.abs(this.vx) * 0.4; }
+      if (this.x > W - hardM)     { this.x = W - hardM; this.vx = -Math.abs(this.vx) * 0.4; }
+      if (this.y < hardM)         { this.y = hardM; this.vy = Math.abs(this.vy) * 0.4; }
+
+      this.rot = Math.sin(this.phase * 2) * 0.15;
+    } else if (!this.landed) {
+      // dying: persistent velocity + air drag + gravity + flutter
+      const since = t - this.deathT;
+      const flutterAmp = Math.max(0, 1 - since / 1500);
+      const flutter = (Math.sin(since * 0.018) * 3 * DPR
+                    +  Math.sin(since * 0.043) * 1.2 * DPR) * flutterAmp;
+
+      // air drag — strong while flying, weak once slow
+      const drag = 0.94;
+      this.vx *= drag;
+      this.vy *= drag;
+      this.vy += 0.18 * DPR;            // gravity
+
+      // corpses fly off-screen left/right; only the ceiling bounces back
+      const margin = 6 * DPR;
+      if (this.y < margin && this.vy < 0)        this.vy = -this.vy * 0.5;
+
+      this.x += this.vx + flutter + this.driftVx * flutterAmp;
+      this.y += this.vy;
+      this.spin *= 0.985;
+      this.rot += this.spin;
+
+      // shrink flash back to normal
+      if (this.flashScale > 1) this.flashScale = Math.max(1, this.flashScale - dt * 0.003);
+
+      // land
+      const groundY = H - 14 * DPR;
+      if (this.y >= groundY) {
+        this.y = groundY;
+        this.landed = true;
+        this.landT = t;
+        this.vy = 0;
+        this.vx = 0;
+        this.spin = 0;
+      }
+    } else {
+      // on ground — fade out slowly
+      this.opacity -= dt * 0.0006;
+    }
+  }
+
+  draw(ctx) {
+    if (this.opacity <= 0) return;
+    const s = this.size;
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.rot);
+    ctx.scale(this.flashScale, this.flashScale);
+    ctx.globalAlpha = this.opacity;
+
+    // wings (only while alive — flutter)
+    if (this.alive) {
+      const w = Math.sin(performance.now() * 0.06 + this.phase) * 0.35 + 0.7;
+      ctx.fillStyle = 'rgba(255,255,255,0.32)';
+      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.lineWidth = 1 * DPR;
+      ctx.beginPath();
+      ctx.ellipse(-s*0.55, -s*0.35, s*0.85*w, s*0.32, -0.45, 0, Math.PI*2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse( s*0.55, -s*0.35, s*0.85*w, s*0.32,  0.45, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // legs (alive only)
+    if (this.alive) {
+      ctx.strokeStyle = 'rgba(15,15,15,0.85)';
+      ctx.lineWidth = 1.2 * DPR;
+      for (const [oy, ax, ay] of [
+        [-s*0.2, -s*0.9,  s*0.55],
+        [ 0,     -s*1.0,  s*0.75],
+        [ s*0.25,-s*0.9,  s*0.95],
+        [-s*0.2,  s*0.9,  s*0.55],
+        [ 0,      s*1.0,  s*0.75],
+        [ s*0.25, s*0.9,  s*0.95],
+      ]) {
+        ctx.beginPath();
+        ctx.moveTo(0, oy);
+        ctx.quadraticCurveTo(ax * 0.5, oy + 2*DPR, ax, ay);
+        ctx.stroke();
+      }
+    } else {
+      // dead — drooping legs
+      ctx.strokeStyle = 'rgba(15,15,15,0.6)';
+      ctx.lineWidth = 1 * DPR;
+      for (const sgn of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(s*0.2*sgn, 0);
+        ctx.lineTo(s*0.5*sgn, s*0.6);
+        ctx.stroke();
+      }
+    }
+
+    // body
+    ctx.fillStyle = '#0e0e0e';
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+    ctx.lineWidth = 0.6 * DPR;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, s*0.4, s*0.78, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.stroke();
+
+    // head
+    ctx.fillStyle = '#0e0e0e';
+    ctx.beginPath();
+    ctx.arc(0, -s*0.65, s*0.27, 0, Math.PI*2);
+    ctx.fill();
+
+    // proboscis (alive only)
+    if (this.alive) {
+      ctx.strokeStyle = 'rgba(20,20,20,0.9)';
+      ctx.lineWidth = 1 * DPR;
+      ctx.beginPath();
+      ctx.moveTo(0, -s*0.85);
+      ctx.lineTo(0, -s*1.25);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // re-hit a corpse: knock it around, no score
+  applyKnockback(t, swatVx = 0, swatVy = 0) {
+    // small cooldown so a single overlap doesn't apply force every frame
+    if (t - (this.lastHitT || 0) < 140) return false;
+    this.lastHitT = t;
+    const swatSpeed = Math.hypot(swatVx, swatVy);
+    if (swatSpeed > SWAT_THRESHOLD) {
+      const factor = 1.5;
+      this.vx = swatVx * factor;
+      this.vy = swatVy * factor - 2 * DPR;
+      this.spin = (Math.random() - 0.5) * 0.6 + swatVx / 200;
+    } else {
+      // nudge from any contact (fingertip, punch, slow palm)
+      this.vx += swatVx * 0.6 + (Math.random() - 0.5) * 1.2 * DPR;
+      this.vy += swatVy * 0.6 - 1.8 * DPR;
+      this.spin += (Math.random() - 0.5) * 0.25;
+    }
+    // wake up landed corpse + restore some visibility
+    this.landed = false;
+    this.flashScale = Math.max(this.flashScale, 1.25);
+    this.opacity = Math.min(1, this.opacity + 0.3);
+    return true;
+  }
+
+  kill(t, swatVx = 0, swatVy = 0) {
+    if (!this.alive) return false;
+    this.alive = false;
+    this.deathT = t;
+    this.lastHitT = t;
+    const swatSpeed = Math.hypot(swatVx, swatVy);
+    if (swatSpeed > SWAT_THRESHOLD) {
+      // swatted — fly in swing direction, lots of spin
+      const factor = 1.4; // knockback strength (per-frame velocity multiplier)
+      this.vx = swatVx * factor;
+      this.vy = swatVy * factor - 2 * DPR; // slight upward kick too
+      this.driftVx = 0;                    // no random drift — direction is intentional
+      this.spin = (Math.random() - 0.5) * 0.6 + (swatVx / 200);
+      this.flashScale = 1.8;
+    } else {
+      // simple kill (fingertip touch, punch, slow contact)
+      this.vx = (Math.random() - 0.5) * 0.5 * DPR;
+      this.vy = -1.5 * DPR;
+      this.driftVx = (Math.random() - 0.5) * 1.5 * DPR;
+      this.spin = (Math.random() - 0.5) * 0.4;
+      this.flashScale = 1.5;
+    }
+    return true;
+  }
+}
+
+// ---------- state ----------
+let poseLandmarker = null;
+let handLandmarker = null;
+let latestLandmarks = null;
+let latestHands = null;        // array of [21 landmarks]
+let lastVideoTime = -1;
+
+// per-hand-index palm tracking for swat detection
+// each entry: { x, y, prevX, prevY, vx, vy, speed, t }
+let palmTrails = [];
+// per-hand grab/release state machine
+// each entry: { mode: 'idle'|'grabbing', held: Mosquito|null, prevPinching: bool }
+let handStates = [];
+// pixels-per-frame threshold for "swat" mode (canvas pixels)
+const SWAT_THRESHOLD = 18;
+let mosquitoes = [];
+let score = 0;
+let lastT = 0;
+let spawnTimer = 0;
+let hitPoints = []; // for visual feedback
+
+function spawnMosquitoes(n) {
+  for (let i = 0; i < n; i++) mosquitoes.push(new Mosquito());
+}
+
+// detect fist + palm center for a hand (21 landmarks)
+// folded finger: tip closer to wrist than PIP joint
+function computeFistState(hand) {
+  if (!hand || hand.length < 21) return { isFist: false, isPinching: false };
+  const wrist = hand[0];
+  const pairs = [[8,6],[12,10],[16,14],[20,18]]; // [tip, pip] for index..pinky
+  let folded = 0;
+  for (const [tipI, pipI] of pairs) {
+    const tipD = Math.hypot(hand[tipI].x - wrist.x, hand[tipI].y - wrist.y);
+    const pipD = Math.hypot(hand[pipI].x - wrist.x, hand[pipI].y - wrist.y);
+    if (tipD < pipD * 1.05) folded++;
+  }
+  const isFist = folded >= 3;
+  // palm centroid: wrist + 4 MCPs
+  const cx = (hand[0].x + hand[5].x + hand[9].x + hand[13].x + hand[17].x) / 5;
+  const cy = (hand[0].y + hand[5].y + hand[9].y + hand[13].y + hand[17].y) / 5;
+  // palm size in canvas pixels (wrist → middle MCP)
+  const palmDx = (hand[9].x - hand[0].x) * W;
+  const palmDy = (hand[9].y - hand[0].y) * H;
+  const palmPx = Math.hypot(palmDx, palmDy);
+  // pinch: thumb tip (4) near index tip (8), middle (12) still extended
+  const tiDx = (hand[4].x - hand[8].x) * W;
+  const tiDy = (hand[4].y - hand[8].y) * H;
+  const pinchDist = Math.hypot(tiDx, tiDy);
+  const middleTipD = Math.hypot(hand[12].x - wrist.x, hand[12].y - wrist.y);
+  const middlePipD = Math.hypot(hand[10].x - wrist.x, hand[10].y - wrist.y);
+  const middleExtended = middleTipD > middlePipD * 1.08;
+  const isPinching = !isFist && pinchDist < palmPx * 0.45 && middleExtended;
+  // pinch point — between thumb tip and index tip
+  const pinchX = (hand[4].x + hand[8].x) * 0.5;
+  const pinchY = (hand[4].y + hand[8].y) * 0.5;
+  return {
+    isFist, isPinching,
+    cx, cy, palmPx,
+    pinchX, pinchY, pinchDist,
+    folded,
+  };
+}
+
+// update per-hand palm trail (velocity / swat speed)
+function updatePalmTrails(t) {
+  const hands = latestHands || [];
+  const next = [];
+  for (let i = 0; i < hands.length; i++) {
+    const fist = computeFistState(hands[i]);
+    const x = (1 - fist.cx) * W;
+    const y = fist.cy * H;
+    const prev = palmTrails[i];
+    let vx = 0, vy = 0, speed = 0;
+    if (prev) {
+      // normalize to a stable 16ms reference so swat feel isn't tied to fps
+      const dt = Math.max(1, t - prev.t);
+      const k = 16 / dt;
+      vx = (x - prev.x) * k;
+      vy = (y - prev.y) * k;
+      speed = Math.hypot(vx, vy);
+    }
+    next.push({ x, y, prevX: prev ? prev.x : x, prevY: prev ? prev.y : y, vx, vy, speed, t, isFist: fist.isFist });
+  }
+  palmTrails = next;
+}
+
+// per-hand grab state machine — pinch to grab, open to throw + kill
+function updateHandStates(t) {
+  const hands = latestHands || [];
+  for (let i = 0; i < 2; i++) {
+    if (!handStates[i]) handStates[i] = { mode: 'idle', held: null, prevPinching: false };
+    const state = handStates[i];
+    const hand = hands[i];
+    const trail = palmTrails[i] || { vx: 0, vy: 0, speed: 0 };
+
+    // hand tracking lost — drop any held mosquito in place (it dies)
+    if (!hand) {
+      if (state.mode === 'grabbing' && state.held) {
+        const m = state.held;
+        m.held = false;
+        m.kill(t, 0, 0);
+      }
+      state.mode = 'idle';
+      state.held = null;
+      state.prevPinching = false;
+      continue;
+    }
+
+    const pose = computeFistState(hand);
+
+    if (state.mode === 'grabbing') {
+      const m = state.held;
+      if (!m || m.opacity <= 0 || !m.held) {
+        state.mode = 'idle';
+        state.held = null;
+      } else {
+        // mosquito follows the pinch point
+        m.x = (1 - pose.pinchX) * W;
+        m.y = pose.pinchY * H;
+        // release on un-pinch — kill + throw with current palm velocity
+        if (!pose.isPinching) {
+          m.held = false;
+          // kill() handles both gentle release and fast throw via SWAT_THRESHOLD
+          if (m.kill(t, trail.vx, trail.vy)) {
+            score++;
+            scoreEl.textContent = score;
+            hitPoints.push({ x: m.x, y: m.y, t });
+          }
+          state.mode = 'idle';
+          state.held = null;
+        }
+      }
+    } else {
+      // idle — pinch transition (open → pinching) attempts to grab nearest mosquito
+      if (pose.isPinching && !state.prevPinching) {
+        const px = (1 - pose.pinchX) * W;
+        const py = pose.pinchY * H;
+        const grabR = Math.max(75 * DPR, pose.palmPx * 0.9);
+        let best = null, bestD = Infinity;
+        for (const m of mosquitoes) {
+          if (!m.alive || m.held) continue;
+          const dx = m.x - px;
+          const dy = m.y - py;
+          const d = dx*dx + dy*dy;
+          if (d < grabR * grabR && d < bestD) { best = m; bestD = d; }
+        }
+        if (best) {
+          state.mode = 'grabbing';
+          state.held = best;
+          best.held = true;
+          best.flashScale = 1.5;
+          hitPoints.push({ x: best.x, y: best.y, t });
+        }
+      }
+    }
+
+    state.prevPinching = pose.isPinching;
+  }
+}
+
+// hand + pose landmarks → screen-space hit points
+// x is mirrored to match the mirrored video display
+function computeHitPoints() {
+  const out = [];
+
+  // Kill rules:
+  //   FIST (punch)            → kill on contact
+  //   OPEN HAND moving fast   → kill + fling (swat)
+  //   OPEN HAND moving slow   → no kill (alive mosquito passes through fingers)
+  //   PINCH                   → no kill (grab logic captures separately)
+  //   Any contact             → can knock around dead corpses (canKillAlive ignored for corpses)
+  if (latestHands && latestHands.length) {
+    for (let hi = 0; hi < latestHands.length; hi++) {
+      const hand = latestHands[hi];
+      const fist = computeFistState(hand);
+      const trail = palmTrails[hi];
+      const vx = trail ? trail.vx : 0;
+      const vy = trail ? trail.vy : 0;
+      const speed = trail ? trail.speed : 0;
+      const state = handStates[hi];
+      // grabbing hand: held mosquito tracks the hand directly — no hit-test needed
+      if (state && state.mode === 'grabbing') continue;
+
+      if (fist.isFist) {
+        // PUNCH — single fat hitbox at palm center
+        const r = Math.max(80 * DPR, fist.palmPx * 1.5);
+        out.push({
+          x: (1 - fist.cx) * W, y: fist.cy * H, r,
+          kind: 'punch', vx, vy, speed, canKillAlive: true,
+        });
+      } else if (fist.isPinching) {
+        // PINCH — corpse-only nudge at pinch point (grab logic handles alive capture)
+        out.push({
+          x: (1 - fist.pinchX) * W, y: fist.pinchY * H, r: 55 * DPR,
+          kind: 'pinch', vx, vy, speed, canKillAlive: false,
+        });
+      } else {
+        // OPEN HAND — only the swat (fast palm swing) kills alive mosquitoes
+        const canKill = speed > SWAT_THRESHOLD;
+        if (canKill) {
+          const r = Math.max(70 * DPR, fist.palmPx * 1.3);
+          out.push({
+            x: (1 - fist.cx) * W, y: fist.cy * H, r,
+            kind: 'swat', vx, vy, speed, canKillAlive: true,
+          });
+        }
+        // fingertips + joints — always nudge corpses; kill alive only if swat-fast
+        const tipIdx  = [4, 8, 12, 16, 20];
+        const jointIdx = [0, 2, 5, 9, 13, 17, 3, 7, 11, 15, 19];
+        for (const i of tipIdx) {
+          const lm = hand[i]; if (!lm) continue;
+          out.push({
+            x: (1 - lm.x) * W, y: lm.y * H, r: 55 * DPR,
+            kind: 'tip', vx, vy, speed, canKillAlive: canKill,
+          });
+        }
+        for (const i of jointIdx) {
+          const lm = hand[i]; if (!lm) continue;
+          out.push({
+            x: (1 - lm.x) * W, y: lm.y * H, r: 42 * DPR,
+            kind: 'joint', vx, vy, speed, canKillAlive: false,
+          });
+        }
+      }
+    }
+  }
+
+  // pose-only fallback (corpse-nudge only — can't tell fist/pinch from pose alone)
+  if (latestLandmarks && (!latestHands || latestHands.length === 0)) {
+    for (const i of [15, 16, 19, 20]) {
+      const lm = latestLandmarks[i];
+      if (!lm) continue;
+      const v = lm.visibility == null ? 1 : lm.visibility;
+      if (v < 0.4) continue;
+      out.push({
+        x: (1 - lm.x) * W, y: lm.y * H, r: 55 * DPR,
+        kind: 'pose', canKillAlive: false,
+      });
+    }
+  }
+
+  return out;
+}
+
+const POSE_CONNECTIONS = [
+  [11,12],[11,13],[13,15],[12,14],[14,16],
+  [11,23],[12,24],[23,24],
+  [23,25],[25,27],[24,26],[26,28],
+];
+const HAND_CONNECTIONS = [
+  // thumb
+  [0,1],[1,2],[2,3],[3,4],
+  // index
+  [0,5],[5,6],[6,7],[7,8],
+  // middle
+  [5,9],[9,10],[10,11],[11,12],
+  // ring
+  [9,13],[13,14],[14,15],[15,16],
+  // pinky
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17],
+];
+const HAND_TIPS = [4, 8, 12, 16, 20];
+
+function drawSkeleton(hits) {
+  ctx.lineCap = 'round';
+
+  // body skeleton (no arm bones — hand model handles those)
+  if (latestLandmarks) {
+    const lm = latestLandmarks;
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+    ctx.lineWidth = 2 * DPR;
+    for (const [a, b] of POSE_CONNECTIONS) {
+      const la = lm[a], lb = lm[b];
+      if (!la || !lb) continue;
+      const va = la.visibility == null ? 1 : la.visibility;
+      const vb = lb.visibility == null ? 1 : lb.visibility;
+      if (va < 0.4 || vb < 0.4) continue;
+      ctx.beginPath();
+      ctx.moveTo((1 - la.x) * W, la.y * H);
+      ctx.lineTo((1 - lb.x) * W, lb.y * H);
+      ctx.stroke();
+    }
+  }
+
+  // hand skeleton (21 points per hand) — punch disc / pinch ring / open joints
+  if (latestHands && latestHands.length) {
+    for (let hi = 0; hi < latestHands.length; hi++) {
+      const hand = latestHands[hi];
+      const pose = computeFistState(hand);
+      const swatSpeed = palmTrails[hi] ? palmTrails[hi].speed : 0;
+      const state = handStates[hi];
+      const isGrabbing = state && state.mode === 'grabbing';
+
+      // bones — color reflects current mode
+      ctx.strokeStyle = pose.isFist
+        ? 'rgba(255,255,255,0.75)'
+        : isGrabbing
+          ? 'rgba(255,220,120,0.95)'
+          : pose.isPinching
+            ? 'rgba(255,220,120,0.75)'
+            : (swatSpeed > SWAT_THRESHOLD ? 'rgba(180,220,255,0.75)' : 'rgba(255,255,255,0.55)');
+      ctx.lineWidth = (pose.isFist ? 2.6 : 2.2) * DPR;
+      for (const [a, b] of HAND_CONNECTIONS) {
+        const la = hand[a], lb = hand[b];
+        if (!la || !lb) continue;
+        ctx.beginPath();
+        ctx.moveTo((1 - la.x) * W, la.y * H);
+        ctx.lineTo((1 - lb.x) * W, lb.y * H);
+        ctx.stroke();
+      }
+
+      if (pose.isFist) {
+        // PUNCH disc — radial glow at palm center
+        const x = (1 - pose.cx) * W;
+        const y = pose.cy * H;
+        const r = Math.max(80 * DPR, pose.palmPx * 1.5);
+        const grad = ctx.createRadialGradient(x, y, r * 0.2, x, y, r);
+        grad.addColorStop(0,   'rgba(255,255,255,0.55)');
+        grad.addColorStop(0.5, 'rgba(255,255,255,0.18)');
+        grad.addColorStop(1,   'rgba(255,255,255,0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI*2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.95)';
+        ctx.beginPath();
+        ctx.arc(x, y, 12 * DPR, 0, Math.PI*2);
+        ctx.fill();
+      } else if (pose.isPinching) {
+        // PINCH ring — warm yellow at pinch point
+        const x = (1 - pose.pinchX) * W;
+        const y = pose.pinchY * H;
+        const ringR = isGrabbing ? 22 * DPR : Math.max(28 * DPR, pose.palmPx * 0.45);
+        const coreColor = isGrabbing ? 'rgba(255,200,80,0.95)' : 'rgba(255,220,140,0.85)';
+        ctx.strokeStyle = coreColor;
+        ctx.lineWidth = 2.5 * DPR;
+        ctx.beginPath();
+        ctx.arc(x, y, ringR, 0, Math.PI*2);
+        ctx.stroke();
+        ctx.fillStyle = coreColor;
+        ctx.beginPath();
+        ctx.arc(x, y, 5 * DPR, 0, Math.PI*2);
+        ctx.fill();
+        // small joints for context
+        for (const i of HAND_TIPS) {
+          const lm = hand[i]; if (!lm) continue;
+          ctx.beginPath();
+          ctx.arc((1 - lm.x) * W, lm.y * H, 3.5 * DPR, 0, Math.PI*2);
+          ctx.fillStyle = 'rgba(255,255,255,0.55)';
+          ctx.fill();
+        }
+      } else {
+        // OPEN HAND — joints
+        for (let i = 0; i < hand.length; i++) {
+          const lm = hand[i];
+          if (!lm) continue;
+          const isTip = HAND_TIPS.includes(i);
+          ctx.beginPath();
+          ctx.arc((1 - lm.x) * W, lm.y * H, (isTip ? 7 : 4) * DPR, 0, Math.PI*2);
+          ctx.fillStyle = isTip ? 'rgba(255,255,255,0.95)' : 'rgba(255,255,255,0.65)';
+          ctx.fill();
+        }
+        // swat trail when palm is moving fast
+        if (palmTrails[hi] && swatSpeed > SWAT_THRESHOLD * 0.6) {
+          const tr = palmTrails[hi];
+          ctx.strokeStyle = `rgba(180,220,255,${Math.min(0.7, swatSpeed / (SWAT_THRESHOLD * 3))})`;
+          ctx.lineWidth = 4 * DPR;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(tr.prevX, tr.prevY);
+          ctx.lineTo(tr.x, tr.y);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  // pose-only fallback: highlight wrists when hands missing
+  if (latestLandmarks && (!latestHands || latestHands.length === 0)) {
+    for (const i of [15, 16]) {
+      const lm = latestLandmarks[i];
+      if (!lm) continue;
+      const v = lm.visibility == null ? 1 : lm.visibility;
+      if (v < 0.4) continue;
+      ctx.beginPath();
+      ctx.arc((1 - lm.x) * W, lm.y * H, 9*DPR, 0, Math.PI*2);
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.fill();
+    }
+  }
+}
+
+function drawHitRipples(t) {
+  for (let i = hitPoints.length - 1; i >= 0; i--) {
+    const p = hitPoints[i];
+    const age = t - p.t;
+    if (age > 400) { hitPoints.splice(i, 1); continue; }
+    const k = age / 400;
+    const r = (15 + 40 * k) * DPR;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(255,255,255,${0.6 * (1 - k)})`;
+    ctx.lineWidth = 2 * DPR * (1 - k);
+    ctx.stroke();
+  }
+}
+
+// ---------- init ----------
+async function init() {
+  startBtn.disabled = true;
+  statusEl.innerHTML = '<div class="sub">모델 불러오는 중...</div>';
+
+  try {
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.9/wasm"
+    );
+    [poseLandmarker, handLandmarker] = await Promise.all([
+      PoseLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numPoses: 1,
+        minPoseDetectionConfidence: 0.5,
+        minPosePresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      }),
+      HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      }),
+    ]);
+
+    statusEl.innerHTML = '<div class="sub">카메라 켜는 중...</div>';
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await new Promise(r => { video.onloadedmetadata = r; });
+    await video.play();
+  } catch (e) {
+    console.error(e);
+    statusEl.innerHTML = `
+      <div class="title">시작 실패</div>
+      <div class="err">${e.message || e}</div>
+      <div class="sub">카메라 권한이 필요합니다. https 또는 localhost 환경에서 열어주세요.</div>
+    `;
+    return;
+  }
+
+  statusEl.style.display = 'none';
+  hintEl.style.display = 'block';
+  setTimeout(() => { hintEl.style.opacity = '0'; hintEl.style.transition = 'opacity 1s ease'; }, 4000);
+
+  spawnMosquitoes(7);
+  requestAnimationFrame(loop);
+}
+
+// ---------- main loop ----------
+function loop(t) {
+  const dt = lastT ? Math.min(50, t - lastT) : 16;
+  lastT = t;
+
+  // pose + hand detect
+  if (video.readyState >= 2 && t !== lastVideoTime) {
+    try {
+      const pRes = poseLandmarker.detectForVideo(video, t);
+      latestLandmarks = (pRes && pRes.landmarks && pRes.landmarks[0]) || null;
+    } catch (e) { /* ignore */ }
+    try {
+      const hRes = handLandmarker.detectForVideo(video, t);
+      latestHands = (hRes && hRes.landmarks) || null;
+    } catch (e) { /* ignore */ }
+    lastVideoTime = t;
+  }
+
+  ctx.clearRect(0, 0, W, H);
+
+  updatePalmTrails(t);
+  updateHandStates(t);
+  const hits = computeHitPoints();
+  drawSkeleton(hits);
+
+  // hit-test — alive needs canKillAlive=true; corpses always get knocked
+  for (const m of mosquitoes) {
+    if (m.held) continue;
+    let killHit = null, knockHit = null;
+    for (const h of hits) {
+      const dx = m.x - h.x;
+      const dy = m.y - h.y;
+      if (dx*dx + dy*dy >= h.r * h.r) continue;
+      if (m.alive) {
+        if (h.canKillAlive && (!killHit || (h.speed || 0) > (killHit.speed || 0))) {
+          killHit = h;
+        }
+      } else {
+        if (!knockHit || (h.speed || 0) > (knockHit.speed || 0)) {
+          knockHit = h;
+        }
+      }
+    }
+    if (m.alive && killHit) {
+      if (m.kill(t, killHit.vx || 0, killHit.vy || 0)) {
+        score++;
+        scoreEl.textContent = score;
+        hitPoints.push({ x: m.x, y: m.y, t });
+      }
+    } else if (!m.alive && knockHit) {
+      if (m.applyKnockback(t, knockHit.vx || 0, knockHit.vy || 0)) {
+        hitPoints.push({ x: m.x, y: m.y, t });
+      }
+    }
+  }
+
+  // update + draw mosquitoes
+  for (const m of mosquitoes) {
+    m.update(dt, t);
+    m.draw(ctx);
+  }
+
+  drawHitRipples(t);
+
+  // cull faded + off-screen corpses (they can now fly past the side edges)
+  mosquitoes = mosquitoes.filter(m => {
+    if (m.opacity <= 0) return false;
+    if (!m.alive && !m.landed) {
+      if (m.x < -120 * DPR || m.x > W + 120 * DPR || m.y > H + 200 * DPR) return false;
+    }
+    return true;
+  });
+
+  // respawn — keep at least 5 alive
+  spawnTimer += dt;
+  const aliveCount = mosquitoes.reduce((n, m) => n + (m.alive ? 1 : 0), 0);
+  if (aliveCount < 5 && spawnTimer > 600) {
+    spawnTimer = 0;
+    // spawn from edge
+    const side = Math.floor(Math.random() * 4);
+    let x = Math.random() * W, y = Math.random() * H * 0.6 + H * 0.1;
+    if (side === 0) { x = -10*DPR; }
+    else if (side === 1) { x = W + 10*DPR; }
+    else if (side === 2) { y = -10*DPR; x = Math.random() * W; }
+    mosquitoes.push(new Mosquito(x, y));
+  }
+
+  requestAnimationFrame(loop);
+}
+
+startBtn.addEventListener('click', init);
+</script>
+</body>
+</html>
